@@ -3,9 +3,10 @@
 
     URLParser implementation (usage URLParser.h)
     Private Methods
-    *   parse();
-    *   parseAuthority();
-    *   parseQuery();
+    *   parse()
+    *   parseAuthority()
+    *   parseQuery()
+    *   percentDecode()
 
     Public Methods
     *   getOriginalURL()
@@ -13,6 +14,7 @@
     *   getHostname()
     *   getPort()
     *   getQuery()
+    *   getPath()
     *   getFragment()
     *   getUsername()
     *   getPassword()
@@ -34,6 +36,85 @@
 
 using namespace std;
 
+// Helpers
+
+static bool checkIPv4(const string& host){
+    //four numbers (0-255) separated by '.'
+    int parts = 0, value = 0, digits = 0;
+
+    for(size_t i=0; i<=host.size(); i++){
+        if(i == host.size() || host[i] == '.'){
+            if(digits == 0 || value > 255) return false;
+            parts++;
+            value = digits = 0;
+        }else if(isdigit(static_cast<unsigned char>(host[i])) && digits < 3){
+            value = value * 10 + (host[i] - '0');
+            digits++;
+        }else{
+            return false;
+        };
+    };
+
+    return parts == 4;
+};
+
+static bool checkIPv6(string address){
+    //address without the brackets
+    const size_t zone = address.find("%25");
+
+    if(zone != string::npos){
+        if(zone + 3 == address.size()) return false;    // empty zone id
+        address.erase(zone);
+    };
+
+    const size_t n = address.size();
+    size_t i = 0;
+    int groups = 0;
+    bool compressed = false;    // '::' seen
+
+    if(address.compare(0, 2, "::") == 0){
+        compressed = true;
+        i = 2;
+    };
+
+    while(i < n){
+        size_t end = address.find(':', i);
+
+        if(end == string::npos) end = n;
+
+        const string part = address.substr(i, end - i);
+
+        //IPv4 tail, counts as two groups
+        if(part.find('.') != string::npos){
+            if(end != n || !checkIPv4(part)) return false;
+            groups += 2;
+            break;
+        };
+
+        if(part.empty() || part.size() > 4) return false;
+
+        for(const unsigned char c : part){
+            if(!isxdigit(c)) return false;
+        };
+
+        groups++;
+
+        if(end == n) break;
+
+        i = end + 1;
+
+        if(i < n && address[i] == ':'){
+            if(compressed) return false;
+            compressed = true;
+            i++;
+        }else if(i == n){
+            return false;    // trailing single ':'
+        };
+    };
+
+    return compressed ? groups < 8 : groups == 8;
+};
+
 //constructor
 URLParser::URLParser(const string& url){
     URL.originalURL = url;
@@ -48,7 +129,7 @@ void URLParser::parse(){
     const size_t n = url.size();
     const size_t npos = string::npos;
 
-    auto fail = [](const char* why){
+    auto fail = [this](const char* why){
         URL.isvalid = false;
         throw invalid_argument(string("Invalid URL: ") + why);
     };
@@ -62,6 +143,7 @@ void URLParser::parse(){
     size_t hostStart = npos;
     size_t queryStart = npos;
     size_t fragmentStart = npos;
+    size_t posPortStart = npos;
 
     bool schemePossible = true;
     bool schemeCharOk = true;
@@ -103,7 +185,8 @@ void URLParser::parse(){
                 if(c == '@'){
                     if(seenAt || insideIPv6 || seenIPv6) fail("unexpected @");
                     seenColon = badPort = false;    // that was userinfo
-                    port = 0;
+                    port = 0; 
+                    posPortStart = npos;
                     seenAt = true;
                     hostStart = i + 1;
                 }else if(c == '['){
@@ -119,9 +202,11 @@ void URLParser::parse(){
                 }else if(c == ':' && !insideIPv6){
                     if(seenColon) badPort = true;
                     seenColon = true;
+                    posPortStart = i + 1;
                 }else if(seenColon){
                     if(!isdigit(c)) badPort = true;
-                    else if(port <= 65535) port = port * 10 + (c - '0');
+                    else if(port > 6553 || (port == 6553 && c > '5')) badPort = true;
+                    else port = port * 10 + (c - '0');
                 }
                 continue;
             }
@@ -164,6 +249,7 @@ void URLParser::parse(){
     const bool authority = authorityStart != npos;
     if(authority){
         if(authorityEnd == npos) authorityEnd = n;
+        if(seenColon && posPortStart == authorityEnd) fail("empty port");
         
         const bool isFile = schemeEnd == 4 &&
             tolower(static_cast<unsigned char>(url[0])) == 'f' &&
@@ -186,6 +272,7 @@ void URLParser::parse(){
     URL.hasAuthority = authority;
     URL.hasQuery = queryStart != npos;
     URL.hasFragment = fragmentStart != npos;
+    URL.isIPv4 = false;
     URL.isIPv6 = seenIPv6;
 
     URL.scheme = schemeEnd != npos ? url.substr(0, schemeEnd) : "";
@@ -193,18 +280,108 @@ void URLParser::parse(){
     URL.query = URL.hasQuery ? url.substr(queryStart, queryEnd - queryStart) : "";
     URL.fragment = URL.hasFragment ? url.substr(fragmentStart) : "";
 
-    if(URL.hasAuthority) parseAuthority();
+    vector<size_t> pos = {
+        authorityStart,
+        authorityEnd,
+        hostStart,
+        seenAt ? hostStart - 1 : npos,
+        seenColon ? posPortStart - 1 : npos
+    };
+
+    if(URL.hasAuthority) parseAuthority(pos);
     if(URL.hasQuery) parseQuery();
+
+    //validate IP hosts
+    if(seenIPv6){
+        if(!checkIPv6(URL.hostname.substr(1, URL.hostname.size() - 2)))
+            fail("bad IPv6 address");
+    }else{
+        URL.isIPv4 = checkIPv4(URL.hostname);
+    };
 };
 
-void URLParser::parseAuthority(){
+void URLParser::parseAuthority(const vector<size_t>& pos){
     //parsing logic 
-    // -username and password
+    const string& url = URL.originalURL;
+    const size_t npos = string::npos; 
+
+    if(pos[3] != npos){
+        string userinfo = url.substr(pos[0], pos[3] - pos[0]);
+        
+        size_t colon = userinfo.find(':');
+
+        if(colon != npos){
+            URL.username = userinfo.substr(0, colon);
+            URL.password = userinfo.substr(colon + 1);
+        }else{
+            URL.username = userinfo;
+        }
+    }
+    size_t hostEnd = pos[4] != npos ? pos[4] : pos[1];
+
+    URL.hostname = url.substr(pos[2], hostEnd - pos[2]);
+
+    if(pos[4] != npos){
+        URL.port = url.substr(pos[4] + 1, pos[1] - pos[4] - 1);
+    };
 };
 
 void URLParser::parseQuery(){
-    //parsing logic 
-    // -query and query params
+    //parsequery with decoding
+    const string& query = URL.query;
+    size_t start = 0;
+    size_t n = query.size();
+
+    while(start < n){
+        size_t end = query.find('&', start);
+
+        if(end == string::npos) end = n;
+
+        //skip empty parameters (&&)
+        if(end == start){
+            start++;
+            continue;
+        };
+
+        string param = query.substr(start, end - start);
+
+        size_t equal = param.find('=');
+
+        string key = percentDecode(param.substr(0, equal));
+
+        string value = (equal != string::npos)
+            ? percentDecode(param.substr(equal + 1))
+            : "";
+
+        URL.queryParams[key].push_back(value);
+
+        start = end + 1;
+    };
+};
+
+string URLParser::percentDecode(const string& input){
+    string result;
+    result.reserve(input.size());
+
+    for(size_t i = 0; i < input.size(); i++){
+        if(input[i] == '%'){
+            // Convert two hexadecimal characters into one byte
+            int high = isdigit(input[i+1])
+                ? input[i+1] - '0'
+                : tolower(input[i+1]) - 'a' + 10;
+
+            int low = isdigit(input[i+2])
+                ? input[i+2] - '0'
+                : tolower(input[i+2]) - 'a' + 10;
+
+            result += static_cast<char>((high << 4) | low);
+            i += 2;
+        }else{
+            result += input[i];
+        };
+    };
+
+    return result;
 };
 
 // Public Methods 
@@ -227,6 +404,10 @@ const string& URLParser::getPort() const{
 
 const string& URLParser::getQuery() const{
     return URL.query;
+};
+
+const string& URLParser::getPath() const{
+    return URL.path;
 };
 
 const unordered_map<string, vector<string>>& URLParser::getQueryParams() const{

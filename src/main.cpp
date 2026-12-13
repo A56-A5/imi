@@ -10,13 +10,7 @@
 using namespace std;
 
 int main(){
-    string url;
-    cin >> url;
-
-    URLParser parser(url);
-
-    cout << "url " << url;
-    cout << "Hostname: " << parser.getHostname();
+    
 
     return 0;
 }

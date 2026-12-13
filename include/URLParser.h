@@ -22,6 +22,7 @@ struct URLComponents{
     string port;
 
     string query;
+    string path;
     unordered_map<string, vector<string>> queryParams;
 
     string fragment;
@@ -44,8 +45,9 @@ class URLParser{
 
         //internal parsing methods
         void parse();
-        void parseAuthority();
+        void parseAuthority(const vector<size_t>& pos);
         void parseQuery();
+        string percentDecode(const string& input);
 
     public:
         //constructor
@@ -60,6 +62,7 @@ class URLParser{
         const string& getPort() const;
 
         const string& getQuery() const;
+        const string& getPath() const;
         const string& getFragment() const;
 
         const string& getUsername() const;
